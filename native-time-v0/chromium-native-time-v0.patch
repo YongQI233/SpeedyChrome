@@ -818,7 +818,7 @@ diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thre
 index 365ce53..3f25dbd 100644
 --- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
 +++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
-@@ -26,9 +26,11 @@
+@@ -26,9 +26,10 @@
  #include "base/system/sys_info.h"
  #include "base/task/common/scoped_defer_task_posting.h"
  #include "base/task/common/task_annotator.h"
@@ -826,7 +826,6 @@ index 365ce53..3f25dbd 100644
  #include "base/task/sequenced_task_runner.h"
  #include "base/task/single_thread_task_runner.h"
  #include "base/threading/platform_thread.h"
-+#include "base/time/default_tick_clock.h"
  #include "base/time/time.h"
  #include "base/trace_event/common/trace_event_common.h"
  #include "base/trace_event/trace_event.h"
@@ -841,7 +840,7 @@ index 365ce53..3f25dbd 100644
 +  if (rate == 1.0) {
 +    return nullptr;
 +  }
-+  const auto* real_clock = base::DefaultTickClock::GetInstance();
++  const auto* real_clock = sequence_manager->GetTickClock();
 +  const base::TimeTicks anchor = real_clock->NowTicks();
 +  auto domain = std::make_unique<base::sequence_manager::RateScaledTimeDomain>(
 +      real_clock, anchor, anchor, rate);
@@ -878,6 +877,15 @@ index 365ce53..3f25dbd 100644
        helper_(sequence_manager_, this),
        idle_helper_queue_(helper_.NewTaskQueue(
            MainThreadTaskQueue::QueueCreationParams(
+@@ -419,5 +439,8 @@ MainThreadSchedulerImpl::~MainThreadSchedulerImpl() {
+   CHECK(task_runners_.empty());
+   CHECK(main_thread_only().detached_task_queues.empty());
+   CHECK(!virtual_time_control_task_queue_);
++  if (rate_scaled_time_domain_) {
++    sequence_manager_->ResetTimeDomain();
++  }
+ 
+   if (base::FeatureList::IsEnabled(kInputHandlingModeFromPerformanceScenario) ||
 diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
 index 4e3fddf..eafd3eb 100644
 --- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
