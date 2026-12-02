@@ -79,6 +79,31 @@ jobs:
           cl /nologo /std:c++20 /permissive- /W4 /WX /EHsc /O2 logical_clock_smoke.cc
           ./run-native-smoke.ps1
 
+  chromium-patch-apply:
+    name: Apply patch to pinned Chromium revision
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: chromium/chromium
+          ref: f842f52ef39fd97b449eb27cff414bf05a98ddce
+          path: chromium
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            base/BUILD.gn
+            base/task/sequence_manager/**
+            content/browser/renderer_host/render_process_host_impl.cc
+            content/browser/scheduler/**
+            content/test/BUILD.gn
+            third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
+            third_party/blink/renderer/platform/scheduler/common/web_thread_scheduler.cc
+            third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
+            third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
+      - name: Verify patch applies cleanly
+        run: git -C chromium apply --check ../native-time-v0/chromium-native-time-v0.patch
+
   patch-format:
     name: Chromium patch format
     runs-on: ubuntu-latest
