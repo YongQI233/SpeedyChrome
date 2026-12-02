@@ -62,9 +62,11 @@ for the Blink main-thread scheduler behind
 - [Complete source and test bundle (ZIP)](./native-time-v0/chromium-native-time-v0.zip)
 - [Edge desktop-window probe results](./native-time-v0/edge-desktop-time-probe-results.json)
 
-The ZIP includes the portable logical-clock implementation, unit/smoke tests,
-two-process smoke-test measurements, and reproduction/build notes. The
-desktop-window probe supplements the existing headless Edge/Chrome results.
+The ZIP contains the portable logical-clock implementation and unit/real-wait
+smoke-test sources. The Chromium source patch and Edge desktop-window probe are
+stored separately in the repository. [GitHub Actions validation](./.github/workflows/native-time-v0.yml)
+compiles the portable tests with GCC and MSVC, runs independent smoke processes
+and sanitizers, and checks patch syntax. It does not build Chromium itself.
 
 **Scope and validation status:** this is a scheduler-layer prototype, not
 global browser time scaling. Browser UI/I/O queues, workers, `Date.now()`,

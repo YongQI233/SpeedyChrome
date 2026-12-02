@@ -1,0 +1,87 @@
+name: Native Time v0 validation
+
+'on':
+  push:
+    paths:
+      - 'native-time-v0/**'
+      - '.github/workflows/native-time-v0.yml'
+  pull_request:
+    paths:
+      - 'native-time-v0/**'
+      - '.github/workflows/native-time-v0.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-portable-tests:
+    name: Linux · GCC · sanitizers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract portable test bundle
+        run: unzip -q native-time-v0/chromium-native-time-v0.zip -d native-time-v0/bundle
+      - name: Compile and run logical clock tests
+        working-directory: native-time-v0/bundle/native-clock
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_test.cc -o logical_clock_test
+          ./logical_clock_test
+      - name: Compile and run real-wait smoke tests
+        working-directory: native-time-v0/bundle/native-clock
+        run: |
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_smoke.cc -o logical_clock_smoke
+          ./logical_clock_smoke > browser-queue.json &
+          browser_pid=$!
+          ./logical_clock_smoke > renderer-queue.json &
+          renderer_pid=$!
+          wait "$browser_pid"
+          wait "$renderer_pid"
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for filename in ("browser-queue.json", "renderer-queue.json"):
+              result = json.loads(Path(filename).read_text())
+              assert len(result["cases"]) == 4, filename
+              assert all(case["passed"] for case in result["cases"]), filename
+              print(f"PASS: {filename}")
+          PY
+      - name: Run undefined-behavior and address sanitizers
+        working-directory: native-time-v0/bundle/native-clock
+        run: |
+          g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic logical_clock_test.cc -o logical_clock_test_san
+          ./logical_clock_test_san
+
+  windows-msvc-tests:
+    name: Windows · MSVC
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Extract portable test bundle
+        shell: pwsh
+        run: Expand-Archive -Path native-time-v0/chromium-native-time-v0.zip -DestinationPath native-time-v0/bundle
+      - name: Compile and run logical clock tests
+        working-directory: native-time-v0/bundle/native-clock
+        shell: cmd
+        run: |
+          cl /nologo /std:c++20 /permissive- /W4 /WX /EHsc /O2 logical_clock_test.cc
+          logical_clock_test.exe
+      - name: Compile and run two-process real-wait smoke tests
+        working-directory: native-time-v0/bundle/native-clock
+        shell: pwsh
+        run: |
+          cl /nologo /std:c++20 /permissive- /W4 /WX /EHsc /O2 logical_clock_smoke.cc
+          ./run-native-smoke.ps1
+
+  patch-format:
+    name: Chromium patch format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate patch syntax and pinned base
+        run: |
+          git apply --stat native-time-v0/chromium-native-time-v0.patch
+          grep -F 'f842f52ef39fd97b449eb27cff414bf05a98ddce' README.md
