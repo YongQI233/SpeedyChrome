@@ -59,14 +59,16 @@ for the Blink main-thread scheduler behind
 `--logical-time-rate-for-testing=<rate>`.
 
 - [Patch](./native-time-v0/chromium-native-time-v0.patch)
-- [Complete source and test bundle (ZIP)](./native-time-v0/chromium-native-time-v0.zip)
+- [Portable native-clock source and tests](./native-time-v0/native-clock/)
+- [GitHub Actions validation workflow](./.github/workflows/native-time-v0.yml)
 - [Edge desktop-window probe results](./native-time-v0/edge-desktop-time-probe-results.json)
 
-The ZIP contains the portable logical-clock implementation and unit/real-wait
-smoke-test sources. The Chromium source patch and Edge desktop-window probe are
-stored separately in the repository. [GitHub Actions validation](./.github/workflows/native-time-v0.yml)
+The portable logical-clock implementation and unit/real-wait smoke-test sources
+are stored individually in the repository. The Chromium source patch and Edge
+desktop-window probe are separate files. [GitHub Actions validation](./.github/workflows/native-time-v0.yml)
 compiles the portable tests with GCC and MSVC, runs independent smoke processes
-and sanitizers, and checks patch syntax. It does not build Chromium itself.
+and sanitizers, checks patch syntax, and publishes a downloadable source/test
+artifact. It does not build Chromium itself.
 
 **Scope and validation status:** this is a scheduler-layer prototype, not
 global browser time scaling. Browser UI/I/O queues, workers, `Date.now()`,

@@ -20,15 +20,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Extract portable test bundle
-        run: unzip -q native-time-v0/chromium-native-time-v0.zip -d native-time-v0/bundle
       - name: Compile and run logical clock tests
-        working-directory: native-time-v0/bundle/native-clock
+        working-directory: native-time-v0/native-clock
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_test.cc -o logical_clock_test
           ./logical_clock_test
       - name: Compile and run real-wait smoke tests
-        working-directory: native-time-v0/bundle/native-clock
+        working-directory: native-time-v0/native-clock
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_smoke.cc -o logical_clock_smoke
           ./logical_clock_smoke > browser-queue.json &
@@ -47,10 +45,18 @@ jobs:
               print(f"PASS: {filename}")
           PY
       - name: Run undefined-behavior and address sanitizers
-        working-directory: native-time-v0/bundle/native-clock
+        working-directory: native-time-v0/native-clock
         run: |
           g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -pedantic logical_clock_test.cc -o logical_clock_test_san
           ./logical_clock_test_san
+      - name: Upload source and smoke results
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-time-v0-source-and-tests
+          path: |
+            native-time-v0/native-clock/
+            native-time-v0/chromium-native-time-v0.patch
+            native-time-v0/edge-desktop-time-probe-results.json
 
   windows-msvc-tests:
     name: Windows · MSVC
@@ -60,17 +66,14 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Extract portable test bundle
-        shell: pwsh
-        run: Expand-Archive -Path native-time-v0/chromium-native-time-v0.zip -DestinationPath native-time-v0/bundle
       - name: Compile and run logical clock tests
-        working-directory: native-time-v0/bundle/native-clock
+        working-directory: native-time-v0/native-clock
         shell: cmd
         run: |
           cl /nologo /std:c++20 /permissive- /W4 /WX /EHsc /O2 logical_clock_test.cc
           logical_clock_test.exe
       - name: Compile and run two-process real-wait smoke tests
-        working-directory: native-time-v0/bundle/native-clock
+        working-directory: native-time-v0/native-clock
         shell: pwsh
         run: |
           cl /nologo /std:c++20 /permissive- /W4 /WX /EHsc /O2 logical_clock_smoke.cc
