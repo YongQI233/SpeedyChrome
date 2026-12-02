@@ -67,8 +67,8 @@ The portable logical-clock implementation and unit/real-wait smoke-test sources
 are stored individually in the repository. The Chromium source patch and Edge
 desktop-window probe are separate files. [GitHub Actions validation](./.github/workflows/native-time-v0.yml)
 compiles the portable tests with GCC and MSVC, runs independent smoke processes
-and sanitizers, checks patch syntax, and publishes a downloadable source/test
-artifact. It does not build Chromium itself.
+and sanitizers, verifies that the patch applies to the pinned Chromium source,
+and publishes a downloadable source/test artifact. It does not build Chromium itself.
 
 **Scope and validation status:** this is a scheduler-layer prototype, not
 global browser time scaling. Browser UI/I/O queues, workers, `Date.now()`,
