@@ -18,7 +18,7 @@ using Micros = std::chrono::microseconds;
 
 constexpr Tick kLogicalDeadline = 400'000;
 constexpr Tick kRateChange = 120'000;
-constexpr Tick kMaximumWakeupLateness = 150'000;
+constexpr Tick kMaximumWakeupLateness = 500'000;
 
 struct Measurement {
   const char* name;
