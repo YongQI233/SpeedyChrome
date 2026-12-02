@@ -1,0 +1,918 @@
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index 9569528..5c16f48 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -815,6 +815,9 @@ component("base") {
+     "task/sequence_manager/enqueue_order_generator.h",
+     "task/sequence_manager/fence.cc",
+     "task/sequence_manager/fence.h",
++    "task/sequence_manager/logical_clock.h",
++    "task/sequence_manager/rate_scaled_time_domain.cc",
++    "task/sequence_manager/rate_scaled_time_domain.h",
+     "task/sequence_manager/sequence_manager.cc",
+     "task/sequence_manager/sequence_manager.h",
+     "task/sequence_manager/sequence_manager_impl.cc",
+diff --git a/base/task/sequence_manager/logical_clock.h b/base/task/sequence_manager/logical_clock.h
+new file mode 100644
+index 0000000..0986775
+--- /dev/null
++++ b/base/task/sequence_manager/logical_clock.h
+@@ -0,0 +1,104 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BASE_TASK_SEQUENCE_MANAGER_LOGICAL_CLOCK_H_
++#define BASE_TASK_SEQUENCE_MANAGER_LOGICAL_CLOCK_H_
++
++#include <cstdint>
++#include <limits>
++#include <optional>
++
++namespace base::sequence_manager::internal {
++
++// Own the clock on one sequence. Pass nondecreasing microsecond readings from
++// an unscaled monotonic clock. Rates are exact multiples of 0.001x.
++class LogicalClock {
++ public:
++  using Tick = std::uint64_t;
++  using Rate = std::uint32_t;
++  static constexpr Rate kOne = 1000;
++  static constexpr Rate kMaximumRate = 16 * kOne;
++
++  explicit LogicalClock(Tick real_us, Tick logical_us = 0)
++      : real_anchor_(real_us), logical_anchor_{logical_us, 0} {}
++
++  Tick Now(Tick real_us) const { return Sample(real_us).whole; }
++
++  // Zero pauses logical time. Reanchoring preserves sub-microsecond progress.
++  bool SetRate(Tick real_us, Rate rate_milli) {
++    if (real_us < real_anchor_ || rate_milli > kMaximumRate) {
++      return false;
++    }
++    logical_anchor_ = Sample(real_us);
++    real_anchor_ = real_us;
++    rate_ = rate_milli;
++    return true;
++  }
++
++  Rate rate() const { return rate_; }
++
++  // Returns the earliest real tick that is not before the logical deadline.
++  // A paused or out-of-range deadline has no scheduled real wake-up.
++  std::optional<Tick> RealDeadline(Tick real_us, Tick logical_deadline_us) const {
++    const Tick effective_real = real_us < real_anchor_ ? real_anchor_ : real_us;
++    const LogicalInstant now = Sample(effective_real);
++    if (logical_deadline_us <= now.whole) {
++      return effective_real;
++    }
++    if (rate_ == 0) {
++      return std::nullopt;
++    }
++
++    const Tick remaining = logical_deadline_us - now.whole;
++    // Divide the large logical interval before multiplying by kOne so the
++    // conversion works across the entire Tick range.
++    Tick groups = remaining / rate_;
++    Tick tail_milli = (remaining % rate_) * kOne;
++    if (tail_milli < now.fraction) {
++      --groups;
++      tail_milli += Tick{rate_} * kOne;
++    }
++    tail_milli -= now.fraction;
++    const Tick tail_real = (tail_milli + rate_ - 1) / rate_;
++
++    const Tick available = kMaxTick - effective_real;
++    if (tail_real > available || groups > (available - tail_real) / kOne) {
++      return std::nullopt;
++    }
++    return effective_real + groups * kOne + tail_real;
++  }
++
++ private:
++  struct LogicalInstant {
++    Tick whole;
++    Tick fraction;  // Thousandths of a microsecond.
++  };
++
++  static constexpr Tick kMaxTick = (std::numeric_limits<Tick>::max)();
++
++  LogicalInstant Sample(Tick real_us) const {
++    if (real_us <= real_anchor_ || rate_ == 0) {
++      return logical_anchor_;
++    }
++
++    const Tick elapsed = real_us - real_anchor_;
++    const Tick groups = elapsed / kOne;
++    const Tick tail = (elapsed % kOne) * rate_ + logical_anchor_.fraction;
++    const Tick tail_whole = tail / kOne;
++    const Tick available = kMaxTick - logical_anchor_.whole;
++    if (tail_whole > available || groups > (available - tail_whole) / rate_) {
++      return {kMaxTick, 0};
++    }
++    const Tick whole = logical_anchor_.whole + groups * rate_ + tail_whole;
++    return {whole, whole == kMaxTick ? 0 : tail % kOne};
++  }
++
++  Tick real_anchor_;
++  LogicalInstant logical_anchor_;
++  Rate rate_ = kOne;
++};
++
++}  // namespace base::sequence_manager::internal
++
++#endif  // BASE_TASK_SEQUENCE_MANAGER_LOGICAL_CLOCK_H_
+diff --git a/base/task/sequence_manager/rate_scaled_time_domain.cc b/base/task/sequence_manager/rate_scaled_time_domain.cc
+new file mode 100644
+index 0000000..31432d7
+--- /dev/null
++++ b/base/task/sequence_manager/rate_scaled_time_domain.cc
+@@ -0,0 +1,126 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/task/sequence_manager/rate_scaled_time_domain.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++
++#include "base/check.h"
++#include "base/check_op.h"
++#include "base/time/time.h"
++
++namespace base::sequence_manager {
++namespace {
++
++using Clock = internal::LogicalClock;
++constexpr Clock::Tick kMaxTimeTicks = (std::numeric_limits<int64_t>::max)();
++
++Clock::Tick ToMicroseconds(TimeTicks ticks) {
++  return static_cast<Clock::Tick>(
++      std::max<int64_t>(0, (ticks - TimeTicks()).InMicroseconds()));
++}
++
++TimeTicks FromMicroseconds(Clock::Tick ticks) {
++  return TimeTicks() + Microseconds(std::min(ticks, kMaxTimeTicks));
++}
++
++Clock::Rate ToRate(double rate) {
++  CHECK(RateScaledTimeDomain::IsValidRate(rate));
++  return static_cast<Clock::Rate>(std::round(rate * Clock::kOne));
++}
++
++}  // namespace
++
++RateScaledTimeDomain::RateScaledTimeDomain(const TickClock* real_clock,
++                                           TimeTicks real_anchor,
++                                           TimeTicks logical_anchor,
++                                           double rate)
++    : real_clock_(*real_clock),
++      clock_(ToMicroseconds(real_anchor), ToMicroseconds(logical_anchor)) {
++  CHECK_GE(real_anchor, TimeTicks());
++  CHECK_GE(logical_anchor, TimeTicks());
++  CHECK(!real_anchor.is_max());
++  CHECK(!logical_anchor.is_max());
++  AutoLock guard(lock_);
++  CHECK(clock_.SetRate(ToMicroseconds(real_anchor), ToRate(rate)));
++}
++
++RateScaledTimeDomain::~RateScaledTimeDomain() = default;
++
++// static
++bool RateScaledTimeDomain::IsValidRate(double rate) {
++  const double units = rate * Clock::kOne;
++  return units >= 0 && units <= Clock::kMaximumRate &&
++         std::abs(units - std::round(units)) < 1e-8;
++}
++
++void RateScaledTimeDomain::SetRate(double rate) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(owner_sequence_);
++  const Clock::Rate new_rate = ToRate(rate);
++  {
++    AutoLock guard(lock_);
++    if (clock_.rate() == new_rate) {
++      return;
++    }
++    CHECK(clock_.SetRate(ToMicroseconds(real_clock_->NowTicks()), new_rate));
++  }
++  // Wake the real pump to recompute its outstanding delayed deadline.
++  NotifyPolicyChanged();
++}
++
++TimeTicks RateScaledTimeDomain::NowTicks() const {
++  AutoLock guard(lock_);
++  return FromMicroseconds(clock_.Now(ToMicroseconds(real_clock_->NowTicks())));
++}
++
++bool RateScaledTimeDomain::MaybeFastForwardToWakeUp(std::optional<WakeUp>,
++                                                   bool) {
++  return false;
++}
++
++const char* RateScaledTimeDomain::GetName() const {
++  return "RateScaledTimeDomain";
++}
++
++const TickClock* RateScaledTimeDomain::GetRealTimeClock() const {
++  return &real_clock_.get();
++}
++
++std::optional<WakeUp> RateScaledTimeDomain::GetRealWakeUp(
++    const WakeUp& wake_up) const {
++  AutoLock guard(lock_);
++  const Clock::Tick real_now = ToMicroseconds(real_clock_->NowTicks());
++  const Clock::Tick earliest = ToMicroseconds(wake_up.earliest_time());
++  if (clock_.Now(real_now) >= earliest) {
++    return WakeUp{};
++  }
++  if (wake_up.time.is_max()) {
++    return std::nullopt;
++  }
++  const auto target = clock_.RealDeadline(real_now, ToMicroseconds(wake_up.time));
++  if (!target || *target >= kMaxTimeTicks) {
++    return std::nullopt;
++  }
++
++  const TimeTicks real_target = FromMicroseconds(*target);
++  TimeDelta real_leeway;
++  if (wake_up.delay_policy == subtle::DelayPolicy::kFlexiblePreferEarly) {
++    const auto start = clock_.RealDeadline(real_now, earliest);
++    CHECK(start);
++    real_leeway = real_target - FromMicroseconds(*start);
++  } else if (wake_up.delay_policy == subtle::DelayPolicy::kFlexibleNoSooner) {
++    const auto end =
++        clock_.RealDeadline(real_now, ToMicroseconds(wake_up.latest_time()));
++    // If the last possible wake-up is out of range, retain the target only.
++    if (end && *end < kMaxTimeTicks) {
++      real_leeway = FromMicroseconds(*end) - real_target;
++    }
++  }
++  return WakeUp{real_target, real_leeway, wake_up.delay_policy};
++}
++
++}  // namespace base::sequence_manager
+diff --git a/base/task/sequence_manager/rate_scaled_time_domain.h b/base/task/sequence_manager/rate_scaled_time_domain.h
+new file mode 100644
+index 0000000..1a0efc1
+--- /dev/null
++++ b/base/task/sequence_manager/rate_scaled_time_domain.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BASE_TASK_SEQUENCE_MANAGER_RATE_SCALED_TIME_DOMAIN_H_
++#define BASE_TASK_SEQUENCE_MANAGER_RATE_SCALED_TIME_DOMAIN_H_
++
++#include <optional>
++
++#include "base/base_export.h"
++#include "base/memory/raw_ref.h"
++#include "base/sequence_checker.h"
++#include "base/synchronization/lock.h"
++#include "base/task/sequence_manager/logical_clock.h"
++#include "base/task/sequence_manager/time_domain.h"
++#include "base/thread_annotations.h"
++
++namespace base::sequence_manager {
++
++inline constexpr char kLogicalTimeRateForTesting[] =
++    "logical-time-rate-for-testing";
++
++// A SequenceManager task clock paced by the unscaled message pump clock. Set
++// this domain before posting any work and keep it alive through destruction of
++// the manager. The real clock must be the manager's configured TickClock.
++class BASE_EXPORT RateScaledTimeDomain final : public TimeDomain {
++ public:
++  RateScaledTimeDomain(const TickClock* real_clock,
++                       TimeTicks real_anchor,
++                       TimeTicks logical_anchor,
++                       double rate);
++  ~RateScaledTimeDomain() override;
++
++  static bool IsValidRate(double rate);
++
++  // Changes the rate continuously on the owning sequence while attached.
++  // A zero rate pauses future delayed work but still allows immediate work.
++  void SetRate(double rate);
++
++  TimeTicks NowTicks() const override;
++
++ private:
++  using Clock = internal::LogicalClock;
++
++  bool MaybeFastForwardToWakeUp(std::optional<WakeUp>, bool) override;
++  const char* GetName() const override;
++  const TickClock* GetRealTimeClock() const override;
++  std::optional<WakeUp> GetRealWakeUp(const WakeUp& wake_up) const override;
++
++  const raw_ref<const TickClock> real_clock_;
++  mutable Lock lock_;
++  Clock clock_ GUARDED_BY(lock_);
++  SEQUENCE_CHECKER(owner_sequence_);
++};
++
++}  // namespace base::sequence_manager
++
++#endif  // BASE_TASK_SEQUENCE_MANAGER_RATE_SCALED_TIME_DOMAIN_H_
+diff --git a/base/task/sequence_manager/sequence_manager_impl.cc b/base/task/sequence_manager/sequence_manager_impl.cc
+index a938447..d87edbe 100644
+--- a/base/task/sequence_manager/sequence_manager_impl.cc
++++ b/base/task/sequence_manager/sequence_manager_impl.cc
+@@ -300,7 +300,11 @@ void SequenceManagerImpl::SetTimeDomain(TimeDomain* time_domain) {
+   DCHECK(!main_thread_only().time_domain);
+   DCHECK(time_domain);
+   time_domain->OnAssignedToSequenceManager(this);
+-  controller_->SetTickClock(time_domain);
++  if (const TickClock* real_clock = time_domain->GetRealTimeClock()) {
++    CHECK_EQ(real_clock, main_thread_only().default_clock.get());
++  } else {
++    controller_->SetTickClock(time_domain);
++  }
+   main_thread_only().time_domain = time_domain;
+   clock_.store(time_domain, std::memory_order_release);
+ }
+@@ -435,11 +439,18 @@ void SequenceManagerImpl::ScheduleWork() {
+ 
+ void SequenceManagerImpl::SetNextWakeUp(LazyNow* lazy_now,
+                                         std::optional<WakeUp> wake_up) {
++  LazyNow real_now(main_thread_only().default_clock);
++  LazyNow* pump_now = lazy_now;
++  if (UsesRealTimeWakeUps()) {
++    // Cache an unscaled tick before converting the future logical deadline.
++    real_now.Now();
++    pump_now = &real_now;
++  }
+   auto next_wake_up = AdjustWakeUp(wake_up, lazy_now);
+   if (next_wake_up && next_wake_up->is_immediate()) {
+     ScheduleWork();
+   } else {
+-    controller_->SetNextDelayedDoWork(lazy_now, next_wake_up);
++    controller_->SetNextDelayedDoWork(pump_now, next_wake_up);
+   }
+ }
+ 
+@@ -481,13 +492,15 @@ SequenceManagerImpl::SelectNextTaskImpl(LazyNow& lazy_now,
+   TRACE_EVENT0(TRACE_DISABLED_BY_DEFAULT("sequence_manager"),
+                "SequenceManagerImpl::SelectNextTask");
+ 
++  LazyNow domain_now(main_thread_clock());
++  LazyNow& task_now = UsesRealTimeWakeUps() ? domain_now : lazy_now;
+   ReloadEmptyWorkQueues();
+-  MoveReadyDelayedTasksToWorkQueues(&lazy_now);
++  MoveReadyDelayedTasksToWorkQueues(&task_now);
+ 
+   // If we sampled now, check if it's time to reclaim memory next time we go
+   // idle.
+-  if (lazy_now.has_value() &&
+-      lazy_now.Now() >= main_thread_only().next_time_to_reclaim_memory) {
++  if (task_now.has_value() &&
++      task_now.Now() >= main_thread_only().next_time_to_reclaim_memory) {
+     main_thread_only().memory_reclaim_scheduled = true;
+   }
+ 
+@@ -577,7 +590,9 @@ std::optional<WakeUp> SequenceManagerImpl::GetPendingWakeUp(
+     SelectTaskOption option) {
+   DCHECK_CALLED_ON_VALID_THREAD(associated_thread_->thread_checker);
+ 
+-  RemoveAllCanceledDelayedTasksFromFront(lazy_now);
++  LazyNow domain_now(main_thread_clock());
++  LazyNow* task_now = UsesRealTimeWakeUps() ? &domain_now : lazy_now;
++  RemoveAllCanceledDelayedTasksFromFront(task_now);
+ 
+   if (main_thread_only().selector.GetHighestPendingPriority(option)) {
+     // If the selector has non-empty queues we trivially know there is immediate
+@@ -599,7 +614,7 @@ std::optional<WakeUp> SequenceManagerImpl::GetPendingWakeUp(
+   // call MoveReadyDelayedTasksToWorkQueues because it's assumed
+   // DelayTillNextTask will return TimeDelta>() if the delayed task is due to
+   // run now.
+-  return AdjustWakeUp(GetNextDelayedWakeUpWithOption(option), lazy_now);
++  return AdjustWakeUp(GetNextDelayedWakeUpWithOption(option), task_now);
+ }
+ 
+ std::optional<WakeUp> SequenceManagerImpl::GetNextDelayedWakeUp() const {
+@@ -628,16 +643,19 @@ std::optional<WakeUp> SequenceManagerImpl::AdjustWakeUp(
+   if (lazy_now->Now() >= wake_up->earliest_time()) {
+     return WakeUp{};
+   }
+-  // If |time_domain| is present, we don't want an actual OS level delayed wake
+-  // up scheduled, so pretend we have no more work. This will result in
+-  // appearing idle and |time_domain| will decide what to do in
+-  // MaybeFastForwardToWakeUp().
++  // Auto-advancing domains omit real deadlines and handle work on idle.
++  // Real-paced domains convert the deadline to the message pump clock.
+   if (main_thread_only().time_domain) {
+-    return std::nullopt;
++    return main_thread_only().time_domain->GetRealWakeUp(*wake_up);
+   }
+   return *wake_up;
+ }
+ 
++bool SequenceManagerImpl::UsesRealTimeWakeUps() const {
++  return main_thread_only().time_domain &&
++         main_thread_only().time_domain->GetRealTimeClock();
++}
++
+ void SequenceManagerImpl::MaybeAddLeewayToTask(Task& task) const {
+   if (!main_thread_only().time_domain) {
+     task.leeway = MessagePump::GetLeewayForCurrentThread();
+@@ -650,7 +668,10 @@ bool SequenceManagerImpl::NextWakeUpNeedsHighRes() {
+   // |non_waking_wake_up_queue|).
+   std::optional<WakeUp> wake_up =
+       main_thread_only().wake_up_queue->GetNextDelayedWakeUp();
+-  if (!wake_up) {
++  if (wake_up && UsesRealTimeWakeUps()) {
++    wake_up = main_thread_only().time_domain->GetRealWakeUp(*wake_up);
++  }
++  if (!wake_up || wake_up->is_immediate()) {
+     return false;
+   }
+   // Rely on leeway being larger than the minimum time of a low resolution timer
+diff --git a/base/task/sequence_manager/sequence_manager_impl.h b/base/task/sequence_manager/sequence_manager_impl.h
+index 4505d8a..fbfa326 100644
+--- a/base/task/sequence_manager/sequence_manager_impl.h
++++ b/base/task/sequence_manager/sequence_manager_impl.h
+@@ -451,10 +451,12 @@ class BASE_EXPORT SequenceManagerImpl
+   // Given a `wake_up` describing when the next delayed task should run, returns
+   // a wake up that should be scheduled on the thread. `is_immediate()` if the
+   // wake up should run immediately. `nullopt` if no wake up is required because
+-  // `wake_up` is `nullopt` or a `time_domain` is used.
++  // `wake_up` is `nullopt` or the domain does not schedule a real wake-up.
+   std::optional<WakeUp> AdjustWakeUp(std::optional<WakeUp> wake_up,
+                                      LazyNow* lazy_now) const;
+ 
++  bool UsesRealTimeWakeUps() const;
++
+   void MaybeAddLeewayToTask(Task& task) const;
+ 
+   // Determines if wall time or thread time should be recorded for the next
+diff --git a/base/task/sequence_manager/sequence_manager_impl_unittest.cc b/base/task/sequence_manager/sequence_manager_impl_unittest.cc
+index d15e946..0caf930 100644
+--- a/base/task/sequence_manager/sequence_manager_impl_unittest.cc
++++ b/base/task/sequence_manager/sequence_manager_impl_unittest.cc
+@@ -35,6 +35,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "base/synchronization/waitable_event.h"
+ #include "base/task/current_thread.h"
++#include "base/task/sequence_manager/rate_scaled_time_domain.h"
+ #include "base/task/sequence_manager/sequence_manager.h"
+ #include "base/task/sequence_manager/task_queue.h"
+ #include "base/task/sequence_manager/task_queue_impl.h"
+@@ -2369,6 +2370,61 @@ TEST_P(SequenceManagerTest, TimeDomainDoesNotCauseWakeUp) {
+   sequence_manager()->ResetTimeDomain();
+ }
+ 
++TEST_P(SequenceManagerTest, RateScaledTimeDomainRemapsPendingWakeUp) {
++  const TimeTicks real_start = mock_tick_clock()->NowTicks();
++  RateScaledTimeDomain domain(mock_tick_clock(), real_start, real_start, 1.0);
++  sequence_manager()->SetTimeDomain(&domain);
++  auto queue = CreateTaskQueue();
++  std::vector<EnqueueOrder> run_order;
++  queue->task_runner()->PostDelayedTask(
++      FROM_HERE, BindOnce(&TestTask, 1, &run_order), Milliseconds(100));
++  EXPECT_EQ(real_start + Milliseconds(100), NextPendingTaskTime());
++
++  AdvanceMockTickClock(Milliseconds(20));
++  const TimeTicks before_change = sequence_manager()->NowTicks();
++  domain.SetRate(2.0);
++  EXPECT_EQ(before_change, sequence_manager()->NowTicks());
++  FastForwardBy(TimeDelta());
++  EXPECT_EQ(real_start + Milliseconds(60), NextPendingTaskTime());
++
++  AdvanceMockTickClock(Milliseconds(39));
++  RunDoWorkOnce();
++  EXPECT_TRUE(run_order.empty());
++  AdvanceMockTickClock(Milliseconds(1));
++  RunDoWorkOnce();
++  EXPECT_THAT(run_order, ElementsAre(1u));
++
++  queue.reset();
++  DestroySequenceManager();
++}
++
++TEST_P(SequenceManagerTest, RateScaledTimeDomainPausesOnlyDelayedWork) {
++  const TimeTicks real_start = mock_tick_clock()->NowTicks();
++  RateScaledTimeDomain domain(mock_tick_clock(), real_start, real_start, 0.0);
++  sequence_manager()->SetTimeDomain(&domain);
++  auto queue = CreateTaskQueue();
++  std::vector<EnqueueOrder> run_order;
++  queue->task_runner()->PostDelayedTask(
++      FROM_HERE, BindOnce(&TestTask, 2, &run_order), Milliseconds(100));
++  queue->task_runner()->PostTask(FROM_HERE, BindOnce(&TestTask, 1, &run_order));
++
++  AdvanceMockTickClock(Seconds(1));
++  FastForwardBy(TimeDelta());
++  EXPECT_THAT(run_order, ElementsAre(1u));
++  EXPECT_EQ(real_start, sequence_manager()->NowTicks());
++  EXPECT_EQ(TimeTicks::Max(), NextPendingTaskTime());
++
++  domain.SetRate(0.5);
++  FastForwardBy(TimeDelta());
++  EXPECT_EQ(real_start + Milliseconds(1200), NextPendingTaskTime());
++  AdvanceMockTickClock(Milliseconds(200));
++  RunDoWorkOnce();
++  EXPECT_THAT(run_order, ElementsAre(1u, 2u));
++
++  queue.reset();
++  DestroySequenceManager();
++}
++
+ TEST_P(SequenceManagerTest,
+        PostDelayedTasksReverseOrderAlternatingTimeDomains) {
+   auto queue = CreateTaskQueue();
+diff --git a/base/task/sequence_manager/time_domain.h b/base/task/sequence_manager/time_domain.h
+index d1d0b0d..4dd474f 100644
+--- a/base/task/sequence_manager/time_domain.h
++++ b/base/task/sequence_manager/time_domain.h
+@@ -47,6 +47,16 @@ class BASE_EXPORT TimeDomain : public TickClock {
+ 
+   virtual const char* GetName() const = 0;
+ 
++  // Returns the unscaled pump clock for a real-paced domain. Other domains
++  // continue to handle delayed work by fast-forwarding on idle.
++  virtual const TickClock* GetRealTimeClock() const { return nullptr; }
++
++  // Converts an absolute task wake-up to the pump clock for real-paced
++  // domains. A domain without real wake-ups returns nullopt.
++  virtual std::optional<WakeUp> GetRealWakeUp(const WakeUp&) const {
++    return std::nullopt;
++  }
++
+   // Tells SequenceManager that internal policy might have changed to
+   // re-evaluate MaybeFastForwardToWakeUp().
+   void NotifyPolicyChanged();
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index 22bf8ff..379a94f 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -61,6 +61,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "base/supports_user_data.h"
+ #include "base/system/sys_info.h"
++#include "base/task/sequence_manager/rate_scaled_time_domain.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+@@ -3862,6 +3863,7 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+   // Propagate the following switches to the renderer command line (along
+   // with any associated values) if present in the browser command line.
+   static const char* const kSwitchNames[] = {
++      base::sequence_manager::kLogicalTimeRateForTesting,
+       switches::kDisableInProcessStackTraces,
+       sandbox::policy::switches::kDisableLandlockSandbox,
+       sandbox::policy::switches::kDisableSeccompFilterSandbox,
+diff --git a/content/browser/scheduler/logical_time_rate_browsertest.cc b/content/browser/scheduler/logical_time_rate_browsertest.cc
+new file mode 100644
+index 0000000..c2f18f8
+--- /dev/null
++++ b/content/browser/scheduler/logical_time_rate_browsertest.cc
+@@ -0,0 +1,163 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <memory>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/message_loop/message_pump.h"
++#include "base/message_loop/message_pump_type.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/sequence_manager/rate_scaled_time_domain.h"
++#include "base/task/sequence_manager/sequence_manager.h"
++#include "base/task/sequence_manager/task_queue.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/test/test_future.h"
++#include "base/threading/thread.h"
++#include "base/time/default_tick_clock.h"
++#include "base/time/time.h"
++#include "content/public/common/content_switches.h"
++#include "content/public/test/browser_test.h"
++#include "content/public/test/browser_test_utils.h"
++#include "content/public/test/content_browser_test.h"
++#include "content/public/test/content_browser_test_utils.h"
++#include "url/gurl.h"
++
++namespace content {
++namespace {
++
++constexpr double kRate = 2.0;
++constexpr auto kLogicalDelay = base::Milliseconds(1600);
++
++class ScaledBrowserProbe final : public base::Thread::Delegate {
++ public:
++  explicit ScaledBrowserProbe(double initial_rate)
++      : initial_rate_(initial_rate),
++        manager_(base::sequence_manager::CreateUnboundSequenceManager()),
++        queue_(manager_->CreateTaskQueue(base::sequence_manager::TaskQueue::Spec(
++            base::sequence_manager::QueueName::DEFAULT_TQ))) {
++    manager_->SetDefaultTaskQueue(queue_.get());
++  }
++
++  scoped_refptr<base::SingleThreadTaskRunner> GetDefaultTaskRunner() override {
++    return queue_->task_runner();
++  }
++
++  void BindToCurrentThread() override {
++    manager_->BindToMessagePump(
++        base::MessagePump::Create(base::MessagePumpType::DEFAULT));
++    const auto* real_clock = base::DefaultTickClock::GetInstance();
++    const base::TimeTicks anchor = real_clock->NowTicks();
++    domain_ = std::make_unique<base::sequence_manager::RateScaledTimeDomain>(
++        real_clock, anchor, anchor, initial_rate_);
++    manager_->SetTimeDomain(domain_.get());
++  }
++
++  void SetRate(double rate) { domain_->SetRate(rate); }
++
++ private:
++  const double initial_rate_;
++  // The time domain must outlive its SequenceManager.
++  std::unique_ptr<base::sequence_manager::RateScaledTimeDomain> domain_;
++  std::unique_ptr<base::sequence_manager::SequenceManager> manager_;
++  base::sequence_manager::TaskQueue::Handle queue_;
++};
++
++void ScheduleProbe(base::OnceCallback<void(base::TimeDelta)> complete,
++                   base::OnceClosure armed) {
++  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::TimeTicks started,
++             base::OnceCallback<void(base::TimeDelta)> reply) {
++            std::move(reply).Run(base::TimeTicks::Now() - started);
++          },
++          base::TimeTicks::Now(), std::move(complete)),
++      kLogicalDelay);
++  if (armed) {
++    std::move(armed).Run();
++  }
++}
++
++class LogicalTimeRateBrowserTest : public ContentBrowserTest {
++ public:
++  void SetUpCommandLine(base::CommandLine* command_line) override {
++    ContentBrowserTest::SetUpCommandLine(command_line);
++    command_line->AppendSwitchASCII(
++        base::sequence_manager::kLogicalTimeRateForTesting,
++        base::NumberToString(kRate));
++  }
++};
++
++IN_PROC_BROWSER_TEST_F(LogicalTimeRateBrowserTest,
++                       RendererAndBrowserQueueUseSameRate) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kSingleProcess)) {
++    GTEST_SKIP() << "Requires a separate renderer process";
++  }
++  ASSERT_TRUE(NavigateToURL(shell(), GURL("data:text/html,native-time-rate")));
++
++  base::Thread browser_probe("BrowserLogicalTimeProbe",
++                             std::make_unique<ScaledBrowserProbe>(kRate));
++  ASSERT_TRUE(browser_probe.Start());
++  ASSERT_TRUE(browser_probe.WaitUntilThreadStarted());
++
++  base::test::TestFuture<base::TimeDelta> browser_result;
++  ASSERT_TRUE(browser_probe.task_runner()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&ScheduleProbe,
++                     base::BindPostTaskToCurrentDefault(
++                         browser_result.GetCallback()),
++                     base::OnceClosure())));
++
++  // performance.now() still reads real elapsed time in this experiment.
++  const auto script = JsReplace(R"JS(
++    new Promise(resolve => {
++      const start = performance.now();
++      setTimeout(() => resolve(Math.round(performance.now() - start)), $1);
++    })
++  )JS",
++                                static_cast<int>(
++                                    kLogicalDelay.InMilliseconds()));
++  const auto renderer_result = EvalJs(shell(), script);
++  ASSERT_TRUE(renderer_result.is_ok()) << renderer_result;
++  const int renderer_elapsed_ms = renderer_result.ExtractInt();
++  EXPECT_GE(renderer_elapsed_ms, 650);
++  EXPECT_LT(renderer_elapsed_ms, 1350);
++  const auto browser_elapsed = browser_result.Get();
++  EXPECT_GE(browser_elapsed, base::Milliseconds(650));
++  EXPECT_LT(browser_elapsed, base::Milliseconds(1350));
++}
++
++IN_PROC_BROWSER_TEST_F(LogicalTimeRateBrowserTest,
++                       BrowserQueueRearmsAnExistingDelay) {
++  auto delegate = std::make_unique<ScaledBrowserProbe>(1.0);
++  auto* probe = delegate.get();
++  base::Thread browser_probe("BrowserLogicalTimeProbe", std::move(delegate));
++  ASSERT_TRUE(browser_probe.Start());
++  ASSERT_TRUE(browser_probe.WaitUntilThreadStarted());
++
++  base::test::TestFuture<base::TimeDelta> result;
++  base::test::TestFuture<void> armed;
++  ASSERT_TRUE(browser_probe.task_runner()->PostTask(
++      FROM_HERE, base::BindOnce(&ScheduleProbe,
++                               base::BindPostTaskToCurrentDefault(
++                                   result.GetCallback()),
++                               base::BindPostTaskToCurrentDefault(
++                                   armed.GetCallback()))));
++  ASSERT_TRUE(armed.Wait());
++  ASSERT_TRUE(browser_probe.task_runner()->PostTask(
++      FROM_HERE, base::BindOnce(&ScaledBrowserProbe::SetRate,
++                               base::Unretained(probe), kRate)));
++  // The original 1600 ms real deadline must be replaced, not merely observed
++  // on the next wake-up from the OS.
++  const auto elapsed = result.Get();
++  EXPECT_GE(elapsed, base::Milliseconds(650));
++  EXPECT_LT(elapsed, base::Milliseconds(1350));
++}
++
++}  // namespace
++}  // namespace content
+diff --git a/content/test/BUILD.gn b/content/test/BUILD.gn
+index 51cb749..a808425 100644
+--- a/content/test/BUILD.gn
++++ b/content/test/BUILD.gn
+@@ -1698,6 +1698,7 @@ test("content_browsertests") {
+     "../browser/renderer_host/unbounded_element_browsertest.cc",
+     "../browser/renderer_host/view_transition_browsertest.cc",
+     "../browser/resource_loading_browsertest.cc",
++    "../browser/scheduler/logical_time_rate_browsertest.cc",
+     "../browser/screen_details/screen_details_browsertest.cc",
+     "../browser/screen_orientation/screen_orientation_browsertest.cc",
+     "../browser/security/coop/cross_origin_opener_policy_browsertest.cc",
+diff --git a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
+index cf44fe8..7f8e8a2 100644
+--- a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
++++ b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
+@@ -6,7 +6,9 @@
+ 
+ #include <cmath>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/task/sequence_manager/rate_scaled_time_domain.h"
+ #include "third_party/blink/public/common/buildflags.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/input/web_touch_event.h"
+@@ -635,6 +637,13 @@ protocol::Response InspectorEmulationAgent::setVirtualTimePolicy(
+     std::optional<int> max_virtual_time_task_starvation_count,
+     std::optional<double> initial_virtual_time,
+     double* virtual_time_ticks_base_ms) {
++  const auto* command_line = base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch(
++          base::sequence_manager::kLogicalTimeRateForTesting)) {
++    // A worker virtual-time override can also affect the renderer pump clock.
++    return protocol::Response::ServerError(
++        "The renderer logical time rate cannot be combined with virtual time");
++  }
+   VirtualTimeController::VirtualTimePolicy scheduler_policy =
+       VirtualTimeController::VirtualTimePolicy::kPause;
+   if (protocol::Emulation::VirtualTimePolicyEnum::Advance == policy) {
+diff --git a/third_party/blink/renderer/platform/scheduler/common/web_thread_scheduler.cc b/third_party/blink/renderer/platform/scheduler/common/web_thread_scheduler.cc
+index e32fe1b..fc9ebc9 100644
+--- a/third_party/blink/renderer/platform/scheduler/common/web_thread_scheduler.cc
++++ b/third_party/blink/renderer/platform/scheduler/common/web_thread_scheduler.cc
+@@ -6,8 +6,12 @@
+ 
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/logging.h"
+ #include "base/message_loop/message_pump_type.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/sequence_manager/rate_scaled_time_domain.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+@@ -46,7 +50,22 @@ WebThreadScheduler::CreateMainThreadScheduler(
+   auto sequence_manager =
+       base::sequence_manager::CreateSequenceManagerOnCurrentThreadWithPump(
+           std::move(message_pump), std::move(settings));
+-  return std::make_unique<MainThreadSchedulerImpl>(std::move(sequence_manager));
++
++  double rate = 1.0;
++  const auto& command_line = *base::CommandLine::ForCurrentProcess();
++  constexpr const auto& rate_switch =
++      base::sequence_manager::kLogicalTimeRateForTesting;
++  if (command_line.HasSwitch(rate_switch) &&
++      (!base::StringToDouble(command_line.GetSwitchValueASCII(rate_switch),
++                             &rate) ||
++       !base::sequence_manager::RateScaledTimeDomain::IsValidRate(rate) ||
++       rate <= 0.0)) {
++    LOG(WARNING) << "Invalid renderer logical time rate. Using 1x.";
++    rate = 1.0;
++  }
++
++  return std::make_unique<MainThreadSchedulerImpl>(std::move(sequence_manager),
++                                                   rate);
+ }
+ 
+ // static
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
+index 365ce53..3f25dbd 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.cc
+@@ -26,9 +26,11 @@
+ #include "base/system/sys_info.h"
+ #include "base/task/common/scoped_defer_task_posting.h"
+ #include "base/task/common/task_annotator.h"
++#include "base/task/sequence_manager/rate_scaled_time_domain.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/threading/platform_thread.h"
++#include "base/time/default_tick_clock.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/common/trace_event_common.h"
+ #include "base/trace_event/trace_event.h"
+@@ -247,25 +249,44 @@ BASE_FEATURE(kLoadingModeFromRAILMode, base::FEATURE_ENABLED_BY_DEFAULT);
+ BASE_FEATURE(kLoadingModeFromPerformanceScenario,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ 
++std::unique_ptr<base::sequence_manager::RateScaledTimeDomain>
++InstallRateScaledTimeDomain(
++    base::sequence_manager::SequenceManager* sequence_manager,
++    double rate) {
++  if (rate == 1.0) {
++    return nullptr;
++  }
++  const auto* real_clock = base::DefaultTickClock::GetInstance();
++  const base::TimeTicks anchor = real_clock->NowTicks();
++  auto domain = std::make_unique<base::sequence_manager::RateScaledTimeDomain>(
++      real_clock, anchor, anchor, rate);
++  sequence_manager->SetTimeDomain(domain.get());
++  return domain;
++}
++
+ }  // namespace
+ 
+ 
+ 
+ MainThreadSchedulerImpl::MainThreadSchedulerImpl(
+-    std::unique_ptr<base::sequence_manager::SequenceManager> sequence_manager)
+-    : MainThreadSchedulerImpl(sequence_manager.get()) {
++    std::unique_ptr<base::sequence_manager::SequenceManager> sequence_manager,
++    double logical_time_rate)
++    : MainThreadSchedulerImpl(sequence_manager.get(), logical_time_rate) {
+   owned_sequence_manager_ = std::move(sequence_manager);
+   MaybeSetBusyLoop();
+ }
+ 
+ MainThreadSchedulerImpl::MainThreadSchedulerImpl(
+-    base::sequence_manager::SequenceManager* sequence_manager)
++    base::sequence_manager::SequenceManager* sequence_manager,
++    double logical_time_rate)
+     : tracing_track_(
+           perfetto::NamedTrack::FromPointer("MainThreadScheduler",
+                                             this,
+                                             perfetto::ThreadTrack::Current())
+               .disable_sibling_merge()),
+       sequence_manager_(sequence_manager),
++      rate_scaled_time_domain_(
++          InstallRateScaledTimeDomain(sequence_manager, logical_time_rate)),
+       helper_(sequence_manager_, this),
+       idle_helper_queue_(helper_.NewTaskQueue(
+           MainThreadTaskQueue::QueueCreationParams(
+diff --git a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
+index 4e3fddf..eafd3eb 100644
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/main_thread_scheduler_impl.h
+@@ -71,6 +71,9 @@
+ namespace base {
+ class LazyNow;
+ class TaskObserver;
++namespace sequence_manager {
++class RateScaledTimeDomain;
++}  // namespace sequence_manager
+ }  // namespace base
+ 
+ namespace blink {
+@@ -173,10 +176,11 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
+   static const char* RAILModeToString(RAILMode rail_mode);
+ 
+   explicit MainThreadSchedulerImpl(
+-      std::unique_ptr<base::sequence_manager::SequenceManager>
+-          sequence_manager);
++      std::unique_ptr<base::sequence_manager::SequenceManager> sequence_manager,
++      double logical_time_rate = 1.0);
+   explicit MainThreadSchedulerImpl(
+-      base::sequence_manager::SequenceManager* sequence_manager);
++      base::sequence_manager::SequenceManager* sequence_manager,
++      double logical_time_rate = 1.0);
+   MainThreadSchedulerImpl(const MainThreadSchedulerImpl&) = delete;
+   MainThreadSchedulerImpl& operator=(const MainThreadSchedulerImpl&) = delete;
+ 
+@@ -695,6 +699,8 @@ class PLATFORM_EXPORT MainThreadSchedulerImpl
+   const SchedulingSettings scheduling_settings_;
+ 
+   raw_ptr<base::sequence_manager::SequenceManager> sequence_manager_;
++  std::unique_ptr<base::sequence_manager::RateScaledTimeDomain>
++      rate_scaled_time_domain_;
+   std::unique_ptr<base::sequence_manager::SequenceManager>
+       owned_sequence_manager_;
+   MainThreadSchedulerHelper helper_;

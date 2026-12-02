@@ -49,3 +49,26 @@ node ./chromium-time-probe.mjs "${env:ProgramFiles(x86)}\Microsoft\Edge\Applicat
 
 - **Edge 和 Chrome**。上述版本已通过原型验证。Edge 的企业策略可能关闭远程调试。 [Edge CDP](https://learn.microsoft.com/en-us/microsoft-edge/devtools/protocol/) · [远程调试策略](https://learn.microsoft.com/en-us/deployedge/microsoft-edge-policies/remotedebuggingallowed)
 - **AdsPower**。Chromium SunBrowser 的 Local API 可返回 `data.ws.puppeteer` 和 `debug_port`。若要移植原型，可在测试配置启动后检查 `/json/protocol`，再对页面目标实际执行实验命令。该流程尚未实测。FlowerBrowser 使用 Firefox。源码级持续倍率需要自行构建 Chromium，或由浏览器厂商集成。 [AdsPower Local API](https://localapi-doc-en.adspower.com/docs/Open-Browser-V2) · [AdsPower 内核说明](https://www.adspower.com/blog/why-you-should-update-browser-kernel-regularly)
+
+## Chromium Native Time Scaling v0
+
+A first Chromium source-level prototype based on Chromium **156.0.8078.4**
+(commit `f842f52ef39fd97b449eb27cff414bf05a98ddce`). It adds a fixed-point
+logical clock and a rate-scaled task time domain, then installs that domain
+for the Blink main-thread scheduler behind
+`--logical-time-rate-for-testing=<rate>`.
+
+- [Patch](./native-time-v0/chromium-native-time-v0.patch)
+- [Complete source and test bundle (ZIP)](./native-time-v0/chromium-native-time-v0.zip)
+- [Edge desktop-window probe results](./native-time-v0/edge-desktop-time-probe-results.json)
+
+The ZIP includes the portable logical-clock implementation, unit/smoke tests,
+two-process smoke-test measurements, and reproduction/build notes. The
+desktop-window probe supplements the existing headless Edge/Chrome results.
+
+**Scope and validation status:** this is a scheduler-layer prototype, not
+global browser time scaling. Browser UI/I/O queues, workers, `Date.now()`,
+`performance.now()`, WebAudio, media, GPU, and real network timing are not
+scaled by this patch. The full Chromium build and Chromium browser tests have
+not yet been run; the included native clock tests and process smoke tests are
+not substitutes for that integration validation.
