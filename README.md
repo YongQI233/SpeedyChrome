@@ -2,6 +2,25 @@
 
 用 Chrome DevTools Protocol（CDP）测量 Chromium 虚拟时间的控制范围。页面定时器可以快进，也可以分批推进来近似平均倍率。持续缩放浏览器内部逻辑需要修改 Chromium 的时钟和任务调度，并为动画及媒体接入对应的速率控制。真实网络、屏幕刷新和音频输出设备依然受各自的时钟约束。
 
+## 快速验证
+
+仓库有两条独立路线：
+
+- **现成 Chrome / Edge**：运行下面的 CDP 探针，比较定时器、动画、媒体和真实网络延迟。无需编译 Chromium。
+- **源码补丁 v0**：测试缩放 Blink 主线程调度器的逻辑时钟。它不是浏览器安装包，也不支持全局倍速。先运行下面的独立 C++ 测试，再查看 [补丁与验证范围](#chromium-native-time-scaling-v0)。
+
+在 Linux 上，用支持 C++20 的 GCC 验证独立时钟（不运行浏览器，也不会访问网络）：
+
+```bash
+cd native-time-v0/native-clock
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_test.cc -o /tmp/speedychrome-clock-test
+/tmp/speedychrome-clock-test
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_smoke.cc -o /tmp/speedychrome-clock-smoke
+/tmp/speedychrome-clock-smoke
+````
+
+第一条程序检查倍率切换的连续性、暂停、在途定时任务、溢出和逆映射；第二条输出四组真实等待时间的 JSON，正常时每组 `passed` 都为 `true`。这些测试不能代替完整 Chromium 构建或浏览器测试。Windows 的 MSVC 命令见 [CI 工作流](./.github/workflows/native-time-v0.yml)。
+
 ## 运行原型
 
 需要 Node.js 22.15 或更新版本，以及支持远程调试的 Chromium 浏览器。把浏览器可执行文件的完整路径传给脚本。以下命令从仓库根目录在 Windows PowerShell 中运行 Edge。
