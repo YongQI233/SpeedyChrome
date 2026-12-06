@@ -17,7 +17,7 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_test.cc -o /tmp
 /tmp/speedychrome-clock-test
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic logical_clock_smoke.cc -o /tmp/speedychrome-clock-smoke
 /tmp/speedychrome-clock-smoke
-````
+```
 
 第一条程序检查倍率切换的连续性、暂停、在途定时任务、溢出和逆映射；第二条输出四组真实等待时间的 JSON，正常时每组 `passed` 都为 `true`。这些测试不能代替完整 Chromium 构建或浏览器测试。Windows 的 MSVC 命令见 [CI 工作流](./.github/workflows/native-time-v0.yml)。
 
@@ -48,6 +48,18 @@ node ./chromium-time-probe.mjs "${env:ProgramFiles(x86)}\Microsoft\Edge\Applicat
 两个浏览器都在约 0.7 ms 真实时间内用完了一次性的 2 秒虚拟预算。分批推进时，Edge 的无音轨视频时间戳增量翻倍，浏览器报告的该视频帧计数却只从 28 增至 29。判断媒体是否真正加速，需要同时看媒体时间、帧计数和音频节奏。
 
 原型覆盖单页面、无窗口模式和本地未加密点播。浏览器进程定时器、有窗口模式、实体显示与音频硬件、直播和受保护媒体仍需实测。
+
+## 有窗口的 Edge：网页倍速不等于视频倍速
+
+在原版 Edge 158.0.4370.45 上，用本地生成的带音轨视频做了单轮对照。窗口可见，页面在采样开始和结束时均未获焦；每组观察约 1.15 秒真实时间。
+
+| 设置 | 视频播放进度 | 浏览器报告的已提交视频帧 | 50 ms 定时器回调 |
+| --- | ---: | ---: | ---: |
+| 原速 | 1.08 秒 | 27 | 23 |
+| 显式设置媒体和动画 2× | 2.17 秒 | 51 | 23 |
+| 分批推进虚拟时间约 2× | 1.23 秒 | 7 | 46 |
+
+显式设置媒体倍速时，视频播放进度接近翻倍。分批推进虚拟时间时，页面定时器回调翻倍，但视频播放进度没有翻倍，提交的帧反而更少。提交帧是浏览器的观测值，不等于屏幕实际显示帧数；这组结果也不能外推到所有网站、直播或受保护媒体。[桌面 Edge 原始数据](./native-time-v0/edge-desktop-time-probe-results.json)
 
 ## CDP 的控制边界
 
@@ -87,7 +99,7 @@ are stored individually in the repository. The Chromium source patch and Edge
 desktop-window probe are separate files. [GitHub Actions validation](./.github/workflows/native-time-v0.yml)
 compiles the portable tests with GCC and MSVC, runs independent smoke processes
 and sanitizers, verifies that the patch applies to the pinned Chromium source,
-and publishes a downloadable source/test artifact. It does not build Chromium itself.
+and publishes a downloadable source/test artifact. See [the passing validation run for the pinned patch](https://github.com/YongQI233/SpeedyChrome/actions/runs/46853938792). It does not build Chromium itself.
 
 **Scope and validation status:** this is a scheduler-layer prototype, not
 global browser time scaling. Browser UI/I/O queues, workers, `Date.now()`,
